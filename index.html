@@ -205,7 +205,9 @@ let listaFiltradaActual = [];
 const params = new URLSearchParams(window.location.search);
 const nombreEquipo = params.get("equipo");
 
-const cacheKey = nombreEquipo ? `equipo_cache_${nombreEquipo.trim().toUpperCase()}` : null;
+function getCacheKey(nombre) {
+    return nombre ? `equipo_cache_${nombre.trim().toUpperCase()}` : null;
+}
 
 function actualizarEstadoUI(texto, esOffline = false) {
     const badge = document.getElementById("estadoConexion");
@@ -225,10 +227,19 @@ function pintarDatosEquipo(equipo) {
     document.getElementById("fechaInstalacion").innerText = equipo.fechaInstalacion || "";
 }
 
-function guardarEnCacheLocal(equipo, correctivos) {
-    if (!cacheKey) return;
+function ordenarCorrectivos(lista) {
+    return [...lista].sort((a, b) => {
+        const fA = a.fechaCorrectivo || "";
+        const fB = b.fechaCorrectivo || "";
+        return fB.localeCompare(fA);
+    });
+}
+
+function guardarEnCacheLocal(nombre, equipo, correctivos) {
+    const key = getCacheKey(nombre);
+    if (!key) return;
     try {
-        localStorage.setItem(cacheKey, JSON.stringify({
+        localStorage.setItem(key, JSON.stringify({
             equipo,
             correctivos,
             actualizadoEn: new Date().toISOString()
@@ -238,10 +249,11 @@ function guardarEnCacheLocal(equipo, correctivos) {
     }
 }
 
-function leerDesdeCacheLocal() {
-    if (!cacheKey) return null;
+function leerDesdeCacheLocal(nombre) {
+    const key = getCacheKey(nombre);
+    if (!key) return null;
     try {
-        const raw = localStorage.getItem(cacheKey);
+        const raw = localStorage.getItem(key);
         return raw ? JSON.parse(raw) : null;
     } catch (e) {
         console.warn("No se pudo leer localStorage:", e);
@@ -250,7 +262,7 @@ function leerDesdeCacheLocal() {
 }
 
 function cargarDesdeRespaldoLocal(motivo) {
-    const cached = leerDesdeCacheLocal();
+    const cached = leerDesdeCacheLocal(nombreEquipo);
     if (cached && cached.equipo) {
         pintarDatosEquipo(cached.equipo);
         listaCorrectivos = Array.isArray(cached.correctivos) ? cached.correctivos : [];
@@ -264,6 +276,41 @@ function cargarDesdeRespaldoLocal(motivo) {
     return false;
 }
 
+async function sincronizarTodosLosEquipos(excluirNombre = null) {
+    if (!navigator.onLine) return;
+
+    try {
+        const equiposSnap = await getDocs(collection(db, "equipos"));
+        let totalSincronizados = 0;
+
+        for (const eqDoc of equiposSnap.docs) {
+            const docId = eqDoc.id;
+            const eqData = eqDoc.data();
+            const nombreDoc = eqData.nombreEquipo || docId;
+
+            if (excluirNombre && nombreDoc.trim().toUpperCase() === excluirNombre.trim().toUpperCase()) {
+                totalSincronizados++;
+                continue;
+            }
+
+            const corrSnap = await getDocs(collection(db, "equipos", docId, "correctivos"));
+            const correctivosDoc = [];
+            corrSnap.forEach((cDoc) => {
+                correctivosDoc.push(cDoc.data());
+            });
+
+            guardarEnCacheLocal(nombreDoc, eqData, ordenarCorrectivos(correctivosDoc));
+            totalSincronizados++;
+        }
+
+        if (totalSincronizados > 0 && nombreEquipo) {
+            actualizarEstadoUI(`En línea · Todos los equipos sincronizados (${totalSincronizados})`, false);
+        }
+    } catch (err) {
+        console.warn("Error al sincronizar todos los equipos:", err);
+    }
+}
+
 if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
         navigator.serviceWorker.register("./service-worker.js").catch((err) => {
@@ -275,7 +322,10 @@ if ("serviceWorker" in navigator) {
 if (!nombreEquipo) {
     document.getElementById("nombreEquipo").innerText =
         "No se recibió el nombre del equipo";
-    actualizarEstadoUI("Sin parámetro de equipo", true);
+    actualizarEstadoUI("Sincronizando equipos disponibles...", false);
+    sincronizarTodosLosEquipos().then(() => {
+        actualizarEstadoUI("Sin parámetro de equipo · Caché verificada", true);
+    });
 } else {
     cargarDatosCompletos();
 }
@@ -303,10 +353,12 @@ async function cargarDatosCompletos() {
                 document.getElementById("correctivos").innerHTML = "";
                 actualizarEstadoUI("Equipo no encontrado", true);
             }
+            await sincronizarTodosLosEquipos();
             return;
         }
 
         const equipo = equipoSnap.data();
+        const nombreReal = equipo.nombreEquipo || nombreEquipo;
         pintarDatosEquipo(equipo);
 
         const correctivosRef = collection(db, "equipos", nombreEquipo, "correctivos");
@@ -317,16 +369,13 @@ async function cargarDatosCompletos() {
             obtenidos.push(docu.data());
         });
 
-        obtenidos.sort((a, b) => {
-            const fA = a.fechaCorrectivo || "";
-            const fB = b.fechaCorrectivo || "";
-            return fB.localeCompare(fA);
-        });
-
-        listaCorrectivos = obtenidos;
-        guardarEnCacheLocal(equipo, listaCorrectivos);
+        listaCorrectivos = ordenarCorrectivos(obtenidos);
+        guardarEnCacheLocal(nombreReal, equipo, listaCorrectivos);
         aplicarFiltros();
-        actualizarEstadoUI("Actualizado en línea · Guardado para uso sin señal", false);
+        actualizarEstadoUI("Actualizado en línea · Sincronizando todos los equipos...", false);
+
+        // Sincroniza en cada carga con conexión todos los equipos y sus correctivos
+        await sincronizarTodosLosEquipos(nombreReal);
     } catch (error) {
         console.error(error);
         const ok = cargarDesdeRespaldoLocal("Error de red · Usando respaldo local");
