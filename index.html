@@ -38,7 +38,22 @@ h2{
     font-size: 18px;
 }
 
-/* MODIFICADO: Cambiado a 1 sola columna para que encaje perfecto en celulares */
+.estado-conexion{
+    display:inline-block;
+    padding:6px 10px;
+    border-radius:6px;
+    font-size:12px;
+    font-weight:bold;
+    margin-bottom:12px;
+    background:#e3f2fd;
+    color:#0277bd;
+}
+
+.estado-offline{
+    background:#fff3e0;
+    color:#e65100;
+}
+
 .filtros{
     display: flex;
     flex-direction: column;
@@ -51,7 +66,7 @@ h2{
     border: 1px solid #ccc;
     border-radius: 6px;
     width: 100%;
-    box-sizing: border-box; /* Asegura que el padding no desborde el ancho */
+    box-sizing: border-box;
     font-size: 14px;
 }
 
@@ -101,6 +116,8 @@ h2{
 <div class="card">
 
     <h1>Historial de Mantenimiento</h1>
+
+    <div id="estadoConexion" class="estado-conexion">Verificando conexión...</div>
 
     <p>
         <strong>Equipo:</strong>
@@ -188,109 +205,137 @@ let listaFiltradaActual = [];
 const params = new URLSearchParams(window.location.search);
 const nombreEquipo = params.get("equipo");
 
-if(!nombreEquipo){
+const cacheKey = nombreEquipo ? `equipo_cache_${nombreEquipo.trim().toUpperCase()}` : null;
 
+function actualizarEstadoUI(texto, esOffline = false) {
+    const badge = document.getElementById("estadoConexion");
+    badge.innerText = texto;
+    if (esOffline) {
+        badge.classList.add("estado-offline");
+    } else {
+        badge.classList.remove("estado-offline");
+    }
+}
+
+function pintarDatosEquipo(equipo) {
+    document.getElementById("nombreEquipo").innerText = equipo.nombreEquipo || "";
+    document.getElementById("marca").innerText = equipo.marca || "";
+    document.getElementById("modelo").innerText = equipo.modelo || "";
+    document.getElementById("datoTecnico").innerText = equipo.datoTecnico || "";
+    document.getElementById("fechaInstalacion").innerText = equipo.fechaInstalacion || "";
+}
+
+function guardarEnCacheLocal(equipo, correctivos) {
+    if (!cacheKey) return;
+    try {
+        localStorage.setItem(cacheKey, JSON.stringify({
+            equipo,
+            correctivos,
+            actualizadoEn: new Date().toISOString()
+        }));
+    } catch (e) {
+        console.warn("No se pudo guardar en localStorage:", e);
+    }
+}
+
+function leerDesdeCacheLocal() {
+    if (!cacheKey) return null;
+    try {
+        const raw = localStorage.getItem(cacheKey);
+        return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+        console.warn("No se pudo leer localStorage:", e);
+        return null;
+    }
+}
+
+function cargarDesdeRespaldoLocal(motivo) {
+    const cached = leerDesdeCacheLocal();
+    if (cached && cached.equipo) {
+        pintarDatosEquipo(cached.equipo);
+        listaCorrectivos = Array.isArray(cached.correctivos) ? cached.correctivos : [];
+        aplicarFiltros();
+        const fechaGuardado = cached.actualizadoEn
+            ? new Date(cached.actualizadoEn).toLocaleString()
+            : "fecha desconocida";
+        actualizarEstadoUI(`${motivo} · Guardado: ${fechaGuardado}`, true);
+        return true;
+    }
+    return false;
+}
+
+if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./service-worker.js").catch((err) => {
+            console.warn("Service Worker no registrado:", err);
+        });
+    });
+}
+
+if (!nombreEquipo) {
     document.getElementById("nombreEquipo").innerText =
         "No se recibió el nombre del equipo";
-
-}
-else{
-
-    cargarEquipo();
-
+    actualizarEstadoUI("Sin parámetro de equipo", true);
+} else {
+    cargarDatosCompletos();
 }
 
-async function cargarEquipo(){
+async function cargarDatosCompletos() {
+    if (!navigator.onLine) {
+        const ok = cargarDesdeRespaldoLocal("Sin conexión (modo local)");
+        if (!ok) {
+            document.getElementById("nombreEquipo").innerText = "Sin conexión y sin datos guardados";
+            document.getElementById("correctivos").innerHTML =
+                "<p>Conéctate a internet al menos una vez para guardar este equipo en el dispositivo.</p>";
+            actualizarEstadoUI("Sin conexión · Sin caché local", true);
+        }
+        return;
+    }
 
-    try{
+    try {
+        const equipoRef = doc(db, "equipos", nombreEquipo);
+        const equipoSnap = await getDoc(equipoRef);
 
-        const equipoRef =
-            doc(db,"equipos",nombreEquipo);
-
-        const equipoSnap =
-            await getDoc(equipoRef);
-
-        if(!equipoSnap.exists()){
-
-            document.getElementById("nombreEquipo")
-                .innerText =
-                "Equipo no encontrado";
-
+        if (!equipoSnap.exists()) {
+            const ok = cargarDesdeRespaldoLocal("No hallado en nube · Usando respaldo");
+            if (!ok) {
+                document.getElementById("nombreEquipo").innerText = "Equipo no encontrado";
+                document.getElementById("correctivos").innerHTML = "";
+                actualizarEstadoUI("Equipo no encontrado", true);
+            }
             return;
-
         }
 
         const equipo = equipoSnap.data();
+        pintarDatosEquipo(equipo);
 
-        document.getElementById("nombreEquipo")
-            .innerText =
-            equipo.nombreEquipo || "";
+        const correctivosRef = collection(db, "equipos", nombreEquipo, "correctivos");
+        const snapshot = await getDocs(correctivosRef);
 
-        document.getElementById("marca")
-            .innerText =
-            equipo.marca || "";
-
-        document.getElementById("modelo")
-            .innerText =
-            equipo.modelo || "";
-
-        document.getElementById("datoTecnico")
-            .innerText =
-            equipo.datoTecnico || "";
-
-        document.getElementById("fechaInstalacion")
-            .innerText =
-            equipo.fechaInstalacion || "";
-
-        cargarCorrectivos();
-
-    }
-    catch(error){
-
-        console.error(error);
-
-    }
-
-}
-
-async function cargarCorrectivos(){
-
-    try{
-
-        const correctivosRef =
-            collection(
-                db,
-                "equipos",
-                nombreEquipo,
-                "correctivos"
-            );
-
-        const snapshot =
-            await getDocs(correctivosRef);
-
-        listaCorrectivos = [];
-
-        snapshot.forEach((docu)=>{
-
-            listaCorrectivos.push(docu.data());
-
+        const obtenidos = [];
+        snapshot.forEach((docu) => {
+            obtenidos.push(docu.data());
         });
 
-        listaCorrectivos.sort((a, b) => {
+        obtenidos.sort((a, b) => {
             const fA = a.fechaCorrectivo || "";
             const fB = b.fechaCorrectivo || "";
             return fB.localeCompare(fA);
         });
 
+        listaCorrectivos = obtenidos;
+        guardarEnCacheLocal(equipo, listaCorrectivos);
         aplicarFiltros();
-
-    }
-    catch(error){
-
+        actualizarEstadoUI("Actualizado en línea · Guardado para uso sin señal", false);
+    } catch (error) {
         console.error(error);
-
+        const ok = cargarDesdeRespaldoLocal("Error de red · Usando respaldo local");
+        if (!ok) {
+            document.getElementById("correctivos").innerHTML =
+                "<p>No se pudo cargar el historial y no hay respaldo guardado en este celular.</p>";
+            actualizarEstadoUI("Error de conexión", true);
+        }
     }
-
 }
 
 function mostrarCorrectivos(lista){
