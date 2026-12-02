@@ -54,6 +54,7 @@ h2{
     color:#e65100;
 }
 
+/* 1 sola columna para que encaje perfecto en celulares */
 .filtros{
     display: flex;
     flex-direction: column;
@@ -203,10 +204,15 @@ let listaCorrectivos = [];
 let listaFiltradaActual = [];
 
 const params = new URLSearchParams(window.location.search);
-const nombreEquipo = params.get("equipo");
+const nombreEquipoParam = params.get("equipo");
+
+function normalizarNombre(nombre) {
+    return (nombre || "").trim().toUpperCase();
+}
 
 function getCacheKey(nombre) {
-    return nombre ? `equipo_cache_${nombre.trim().toUpperCase()}` : null;
+    const limpio = normalizarNombre(nombre);
+    return limpio ? `equipo_cache_${limpio}` : null;
 }
 
 function actualizarEstadoUI(texto, esOffline = false) {
@@ -237,15 +243,17 @@ function ordenarCorrectivos(lista) {
 
 function guardarEnCacheLocal(nombre, equipo, correctivos) {
     const key = getCacheKey(nombre);
-    if (!key) return;
+    if (!key) return false;
     try {
         localStorage.setItem(key, JSON.stringify({
             equipo,
             correctivos,
             actualizadoEn: new Date().toISOString()
         }));
+        return true;
     } catch (e) {
         console.warn("No se pudo guardar en localStorage:", e);
+        return false;
     }
 }
 
@@ -261,8 +269,8 @@ function leerDesdeCacheLocal(nombre) {
     }
 }
 
-function cargarDesdeRespaldoLocal(motivo) {
-    const cached = leerDesdeCacheLocal(nombreEquipo);
+function cargarDesdeRespaldoLocal(nombreObjetivo, motivo) {
+    const cached = leerDesdeCacheLocal(nombreObjetivo);
     if (cached && cached.equipo) {
         pintarDatosEquipo(cached.equipo);
         listaCorrectivos = Array.isArray(cached.correctivos) ? cached.correctivos : [];
@@ -276,38 +284,51 @@ function cargarDesdeRespaldoLocal(motivo) {
     return false;
 }
 
-async function sincronizarTodosLosEquipos(excluirNombre = null) {
-    if (!navigator.onLine) return;
+async function obtenerCorrectivosDeEquipo(docId) {
+    const corrSnap = await getDocs(collection(db, "equipos", docId, "correctivos"));
+    const items = [];
+    corrSnap.forEach((cDoc) => {
+        items.push(cDoc.data());
+    });
+    return ordenarCorrectivos(items);
+}
 
+async function sincronizarTodosLosEquipos() {
     try {
+        actualizarEstadoUI("En línea · Sincronizando todos los equipos...", false);
+
         const equiposSnap = await getDocs(collection(db, "equipos"));
-        let totalSincronizados = 0;
+        let equiposGuardados = 0;
+        let totalCorrectivos = 0;
 
         for (const eqDoc of equiposSnap.docs) {
             const docId = eqDoc.id;
-            const eqData = eqDoc.data();
-            const nombreDoc = eqData.nombreEquipo || docId;
+            const eqData = eqDoc.data() || {};
+            const nombreReal = normalizarNombre(eqData.nombreEquipo || docId);
+            const equipoNormalizado = {
+                ...eqData,
+                nombreEquipo: eqData.nombreEquipo || docId
+            };
 
-            if (excluirNombre && nombreDoc.trim().toUpperCase() === excluirNombre.trim().toUpperCase()) {
-                totalSincronizados++;
-                continue;
+            const correctivosDoc = await obtenerCorrectivosDeEquipo(docId);
+            const ok = guardarEnCacheLocal(nombreReal, equipoNormalizado, correctivosDoc);
+
+            if (ok) {
+                equiposGuardados++;
+                totalCorrectivos += correctivosDoc.length;
             }
-
-            const corrSnap = await getDocs(collection(db, "equipos", docId, "correctivos"));
-            const correctivosDoc = [];
-            corrSnap.forEach((cDoc) => {
-                correctivosDoc.push(cDoc.data());
-            });
-
-            guardarEnCacheLocal(nombreDoc, eqData, ordenarCorrectivos(correctivosDoc));
-            totalSincronizados++;
         }
 
-        if (totalSincronizados > 0 && nombreEquipo) {
-            actualizarEstadoUI(`En línea · Todos los equipos sincronizados (${totalSincronizados})`, false);
-        }
+        actualizarEstadoUI(
+            `Sincronizado: ${equiposGuardados} equipo(s) y ${totalCorrectivos} correctivo(s)`,
+            false
+        );
     } catch (err) {
-        console.warn("Error al sincronizar todos los equipos:", err);
+        console.error("Error al sincronizar todos los equipos:", err);
+        actualizarEstadoUI(
+            `Error al sincronizar todos: ${err.code || err.message || "revisa reglas de Firestore"}`,
+            true
+        );
     }
 }
 
@@ -319,20 +340,18 @@ if ("serviceWorker" in navigator) {
     });
 }
 
-if (!nombreEquipo) {
-    document.getElementById("nombreEquipo").innerText =
-        "No se recibió el nombre del equipo";
-    actualizarEstadoUI("Sincronizando equipos disponibles...", false);
-    sincronizarTodosLosEquipos().then(() => {
-        actualizarEstadoUI("Sin parámetro de equipo · Caché verificada", true);
-    });
-} else {
-    cargarDatosCompletos();
-}
+async function iniciarCarga() {
+    if (!nombreEquipoParam) {
+        document.getElementById("nombreEquipo").innerText =
+            "No se recibió el nombre del equipo";
+        await sincronizarTodosLosEquipos();
+        return;
+    }
 
-async function cargarDatosCompletos() {
+    const nombreLimpio = nombreEquipoParam.trim();
+
     if (!navigator.onLine) {
-        const ok = cargarDesdeRespaldoLocal("Sin conexión (modo local)");
+        const ok = cargarDesdeRespaldoLocal(nombreLimpio, "Sin conexión (modo local)");
         if (!ok) {
             document.getElementById("nombreEquipo").innerText = "Sin conexión y sin datos guardados";
             document.getElementById("correctivos").innerHTML =
@@ -343,49 +362,46 @@ async function cargarDatosCompletos() {
     }
 
     try {
-        const equipoRef = doc(db, "equipos", nombreEquipo);
-        const equipoSnap = await getDoc(equipoRef);
+        const equipoRef = doc(db, "equipos", nombreLimpio);
+        let equipoSnap = await getDoc(equipoRef);
+
+        if (!equipoSnap.exists() && nombreLimpio !== nombreLimpio.toUpperCase()) {
+            equipoSnap = await getDoc(doc(db, "equipos", nombreLimpio.toUpperCase()));
+        }
 
         if (!equipoSnap.exists()) {
-            const ok = cargarDesdeRespaldoLocal("No hallado en nube · Usando respaldo");
+            const ok = cargarDesdeRespaldoLocal(nombreLimpio, "No hallado en nube · Usando respaldo");
             if (!ok) {
                 document.getElementById("nombreEquipo").innerText = "Equipo no encontrado";
                 document.getElementById("correctivos").innerHTML = "";
-                actualizarEstadoUI("Equipo no encontrado", true);
             }
             await sincronizarTodosLosEquipos();
             return;
         }
 
-        const equipo = equipoSnap.data();
-        const nombreReal = equipo.nombreEquipo || nombreEquipo;
+        const equipo = equipoSnap.data() || {};
+        const nombreReal = normalizarNombre(equipo.nombreEquipo || equipoSnap.id);
         pintarDatosEquipo(equipo);
 
-        const correctivosRef = collection(db, "equipos", nombreEquipo, "correctivos");
-        const snapshot = await getDocs(correctivosRef);
-
-        const obtenidos = [];
-        snapshot.forEach((docu) => {
-            obtenidos.push(docu.data());
-        });
-
-        listaCorrectivos = ordenarCorrectivos(obtenidos);
+        const obtenidos = await obtenerCorrectivosDeEquipo(equipoSnap.id);
+        listaCorrectivos = obtenidos;
         guardarEnCacheLocal(nombreReal, equipo, listaCorrectivos);
         aplicarFiltros();
-        actualizarEstadoUI("Actualizado en línea · Sincronizando todos los equipos...", false);
 
-        // Sincroniza en cada carga con conexión todos los equipos y sus correctivos
-        await sincronizarTodosLosEquipos(nombreReal);
+        // Sincroniza todos los equipos y sus correctivos en cada carga con red
+        await sincronizarTodosLosEquipos();
     } catch (error) {
         console.error(error);
-        const ok = cargarDesdeRespaldoLocal("Error de red · Usando respaldo local");
+        const ok = cargarDesdeRespaldoLocal(nombreLimpio, "Error de red · Usando respaldo local");
         if (!ok) {
             document.getElementById("correctivos").innerHTML =
-                "<p>No se pudo cargar el historial y no hay respaldo guardado en este celular.</p>";
+                `<p>No se pudo cargar el historial: ${error.message || "sin datos locales"}.</p>`;
             actualizarEstadoUI("Error de conexión", true);
         }
     }
 }
+
+iniciarCarga();
 
 function mostrarCorrectivos(lista){
 
